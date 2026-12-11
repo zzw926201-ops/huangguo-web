@@ -24,10 +24,28 @@ function esc(s) {
 // ===== 封面：源站是 AES-CBC 加密流，浏览器解密后转 dataURL =====
 const coverCache = new Map();
 
+// /media?url=... 是 Worker 的封面兜底地址，参数里是 URL-encoded 的图片地址，
+// 不能靠扩展名判断，需要单独识别。
 function looksLikeImage(u) {
   if (!u) return false;
   if (/cover-placeholder|logo-huangguo|\.svg|mc\.yandex|google-analytics|pixel|tracker|\/icons\//i.test(u)) return false;
+  if (/\/media\?url=/i.test(u)) return true;
   return /\.(jpg|jpeg|png|webp)(\?|$)/i.test(u);
+}
+
+function magicType(b) {
+  if (!b || b.length < 4) return '';
+  if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50) return 'image/png';
+  if (b[0] === 0x52 && b[1] === 0x49) return 'image/webp';
+  if (b[0] === 0x47 && b[1] === 0x49) return 'image/gif';
+  return '';
+}
+
+function toDataUrl(type, bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  return 'data:' + type + ';base64,' + btoa(bin);
 }
 
 async function decryptCover(url) {
@@ -37,18 +55,20 @@ async function decryptCover(url) {
     const r = await fetch(url);
     if (!r.ok) return '';
     const buf = new Uint8Array(await r.arrayBuffer());
-    if (!buf.length || buf.length % 16) return '';
+    if (!buf.length) return '';
+    // Worker /media 已经解过密，拿到的是明文图片字节，直接转 dataURL
+    const plainType = magicType(buf);
+    if (plainType) {
+      const direct = toDataUrl(plainType, buf);
+      coverCache.set(url, direct);
+      return direct;
+    }
+    if (buf.length % 16) return '';
     const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(IMG_KEY), 'AES-CBC', false, ['decrypt']);
     const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: new TextEncoder().encode(IMG_IV) }, key, buf));
     const pad = plain[plain.length - 1];
     const body = (pad > 0 && pad <= 16 && plain.slice(-pad).every((x) => x === pad)) ? plain.slice(0, -pad) : plain;
-    let type = 'image/jpeg';
-    if (body[0] === 0x89 && body[1] === 0x50) type = 'image/png';
-    else if (body[0] === 0x52 && body[1] === 0x49) type = 'image/webp';
-    else if (body[0] === 0x47 && body[1] === 0x49) type = 'image/gif';
-    let bin = '';
-    for (let i = 0; i < body.length; i += 8192) bin += String.fromCharCode.apply(null, body.subarray(i, i + 8192));
-    const dataUrl = 'data:' + type + ';base64,' + btoa(bin);
+    const dataUrl = toDataUrl(magicType(body) || 'image/jpeg', body);
     coverCache.set(url, dataUrl);
     return dataUrl;
   } catch (e) { return ''; }
@@ -139,20 +159,64 @@ function shapeResponse(path, raw) {
   return raw;
 }
 
-// ===== 请求封装：直连源站优先，Worker 兜底 =====
-async function api(path, options) {
-  const target = translatePath(path);
-  const url = SITE + '/api' + target;
+// ===== 请求封装：直连源站优先（带超时），失败即回落 Worker =====
+// 关键点：部分网络到源站是「静默丢包」，fetch 会卡很久才报错，
+// 没有超时的话页面会一直停在「加载中」而永远走不到 Worker 兜底。
+const DIRECT_TIMEOUT = 6000;
+const DIRECT_DOWN_KEY = 'hg_direct_down';
+const FORCE_WORKER = typeof location !== 'undefined' && /[?&]via=worker\b/.test(location.search);
+
+function directUsable() {
+  if (FORCE_WORKER) return false;
+  try { return sessionStorage.getItem(DIRECT_DOWN_KEY) !== '1'; } catch (e) { return true; }
+}
+
+function markDirectDown(down) {
   try {
-    const r = await fetch(url, Object.assign({ headers: Object.assign({}, UA_HEADERS) }, options || {}));
-    if (!r.ok) throw Error('HTTP ' + r.status);
-    return shapeResponse(path, await r.json());
-  } catch (e) {
-    // 直连失败才回落 Worker，路径用原始的 Worker 风格
-    const r2 = await fetch(WORKER + '/api' + path, Object.assign({ headers: Object.assign({}, UA_HEADERS) }, options || {}));
-    if (!r2.ok) throw e;
-    return await r2.json();
+    if (down) sessionStorage.setItem(DIRECT_DOWN_KEY, '1');
+    else sessionStorage.removeItem(DIRECT_DOWN_KEY);
+  } catch (e) {}
+}
+
+// Worker 的兜底响应是它自己的格式：图片是 /media?url=... 相对路径，补成绝对地址。
+// 源站直连成功时返回的是源站原始格式，不需要这一步。
+function absolutizeWorker(raw) {
+  if (!raw) return raw;
+  const fix = (x) => {
+    if (x && typeof x.vod_pic === 'string' && x.vod_pic.charAt(0) === '/') x.vod_pic = WORKER + x.vod_pic;
+    return x;
+  };
+  if (Array.isArray(raw.list)) raw.list.forEach(fix);
+  else if (Array.isArray(raw.items)) raw.items.forEach(fix);
+  if (!raw.source) raw.source = 'worker';
+  return raw;
+}
+
+async function api(path, options) {
+  let directErr = null;
+  if (directUsable()) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), DIRECT_TIMEOUT) : null;
+    try {
+      const opts = Object.assign({ headers: Object.assign({}, UA_HEADERS) }, options || {});
+      if (ctrl) opts.signal = ctrl.signal;
+      const r = await fetch(SITE + '/api' + translatePath(path), opts);
+      if (!r.ok) throw Error('HTTP ' + r.status);
+      const raw = await r.json();
+      markDirectDown(false);
+      return shapeResponse(path, raw);
+    } catch (e) {
+      // 直连不可用（超时/被封/被拒）：本会话内不再直连，后续请求直接走 Worker
+      directErr = e;
+      markDirectDown(true);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
+  // 回落 Worker，路径用原始的 Worker 风格
+  const r2 = await fetch(WORKER + '/api' + path, Object.assign({ headers: Object.assign({}, UA_HEADERS) }, options || {}));
+  if (!r2.ok) throw directErr || Error('HTTP ' + r2.status);
+  return absolutizeWorker(await r2.json());
 }
 
 // ===== 数据归一化 =====
