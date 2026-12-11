@@ -117,20 +117,25 @@ function translatePath(path) {
 }
 
 // Worker 的返回格式与源站不同，这里把源站原始响应包成页面期望的形状。
-// 页面读的是 {list:[...], total, page}，源站给的是 {data:{items, pagination}}。
+// 页面读的是 {list:[...], total, page, pagecount}，源站给的是 {data:{items, pagination}}。
+// pagecount 必须回填，否则列表页会认为只有 1 页，滚动加载直接失效。
 function shapeResponse(path, raw) {
   const p = path.split('?')[0];
   if (p === '/' || p === '/categories') return raw;
   const d = raw && raw.data;
   if (!d) return raw;
-  // 详情：包成 list
-  if (/^\/detail\//.test(p)) return { list: [fromItem(d)], total: 1 };
+  const qs = path.indexOf('?') >= 0 ? path.slice(path.indexOf('?')) : '';
+  const size = Number((qs.match(/[?&]size=(\d+)/) || [])[1]) || 0;
+  // 详情：包成 list，并带上选集
+  if (/^\/detail\//.test(p)) return { list: [fromDetail(d)], total: 1, page: 1, pagecount: 1, source: 'direct' };
   // 分类 / 搜索 / 榜单：items -> list
   if (d.items) {
     const pg = d.pagination || {};
-    return { list: d.items.map(fromItem), total: pg.total || 0, page: pg.page || 1 };
+    const total = pg.total || 0;
+    const pagecount = pg.pages || (size && total ? Math.max(1, Math.ceil(total / size)) : 1);
+    return { list: d.items.map(fromItem), total, page: pg.page || 1, pagecount, source: 'direct' };
   }
-  if (d.id) return { list: [fromItem(d)], total: 1 };
+  if (d.id) return { list: [fromDetail(d)], total: 1, page: 1, pagecount: 1, source: 'direct' };
   return raw;
 }
 
@@ -182,6 +187,36 @@ function fromItem(it) {
     total_episodes: Number(it.total_episodes || 0),
     is_finished: !!it.is_finished
   };
+}
+
+// 详情归一化：在列表字段之外补上选集与展示字段，供播放页使用。
+// 源站详情接口的 episodes 可能为空，此时按 episode_count 生成等长选集。
+function fromDetail(it) {
+  const base = fromItem(it);
+  const n = Number(it.episode_count || it.total_episodes || 0);
+  let eps;
+  if (Array.isArray(it.episodes) && it.episodes.length) {
+    eps = it.episodes.map((e, i) => {
+      const num = String(e.ep_num != null ? e.ep_num : i + 1);
+      return { ep: num, url: SITE + '/video/' + it.id + '/', title: '第' + num + '集' };
+    });
+  } else {
+    eps = Array.from({ length: Math.max(1, n) }, (_, i) => ({
+      ep: String(i + 1),
+      url: SITE + '/video/' + it.id + '/',
+      title: '第' + (i + 1) + '集'
+    }));
+  }
+  return Object.assign(base, {
+    vod_episode_count: n || eps.length,
+    vod_finished: !!it.is_finished,
+    vod_tags: Array.isArray(it.tags) ? it.tags : [],
+    vod_year: (it.created_at || '').slice(0, 4),
+    vod_author: (it.author && it.author.name) || '',
+    vod_hot: (it.counts && it.counts.hot) || it.hot || 0,
+    vod_created: it.created_at || '',
+    episodes: eps
+  });
 }
 
 function cardHtml(x) {
